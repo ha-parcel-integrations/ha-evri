@@ -26,7 +26,7 @@ from .const import (
     DIRECTION_OUTGOING,
     DOMAIN,
 )
-from .contents import normalize_code
+from .contents import ContentsStore, normalize_code
 from .parcels import tracked_direction
 
 SERVICE_TRACK_PARCEL = "track_parcel"
@@ -128,8 +128,13 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def _untrack(call: ServiceCall) -> None:
         code = normalize_tracking_code(call.data[CONF_TRACKING_CODE])
         entry = _resolve_entry(hass, call.data.get(CONF_POSTAL_CODE))
-        if (store := _contents_store(entry)) is not None:
-            store.async_set(code, None)
+        store = _contents_store(entry)
+        if store is None:
+            # The saved file outlives an unloaded entry, so clear it there too
+            # or the old text returns when the same code is tracked again.
+            store = ContentsStore(hass, entry.entry_id)
+            await store.async_load()
+        store.async_set(code, None)
         current = entry.options.get(CONF_PARCELS, [])
         kept = [parcel for parcel in current if parcel.get(CONF_TRACKING_CODE) != code]
         if len(kept) != len(current):

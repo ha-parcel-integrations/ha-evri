@@ -1,11 +1,16 @@
 """Tests for the contents field, the update_contents action and its overlay."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.util import dt as dt_util
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.evri import async_remove_entry
 from custom_components.evri.const import (
@@ -174,6 +179,40 @@ async def test_untrack_on_unloaded_entry_still_works(hass):
     assert entry.options[CONF_PARCELS] == []
     with pytest.raises(ServiceValidationError):
         await _call(hass, "track_parcel", {CONF_TRACKING_CODE: "X1", "contents": "Hat"})
+
+
+async def test_untrack_on_unloaded_entry_forgets_the_contents(hass, hass_storage):
+    entry = await _setup(hass)
+    await _call(
+        hass, "update_contents", {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Hat"}
+    )
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    entry.mock_state(hass, ConfigEntryState.SETUP_RETRY)
+    async_setup_services(hass)
+    await _call(hass, "untrack_parcel", {CONF_TRACKING_CODE: ACTIVE_CODE})
+    assert entry.options[CONF_PARCELS] == []
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=30))
+    await hass.async_block_till_done()
+    saved = hass_storage[f"{DOMAIN}.contents.{entry.entry_id}"]["data"]
+    assert ACTIVE_CODE not in str(saved)
+    fresh = ContentsStore(hass, entry.entry_id)
+    await fresh.async_load()
+    assert fresh.get(ACTIVE_CODE) is None
+    # Tracking the same code again once the entry is loaded shows no old text.
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.options, CONF_PARCELS: [{CONF_TRACKING_CODE: ACTIVE_CODE}]},
+    )
+    with patch(FETCH, new=AsyncMock(side_effect=_answer)):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.runtime_data.coordinator.data[0]["contents"] is None
 
 
 async def test_cap_drops_the_oldest(hass):
