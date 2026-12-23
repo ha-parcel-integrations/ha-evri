@@ -220,9 +220,24 @@ class EvriCoordinator(DataUpdateCoordinator[list[dict]]):
 
     @callback
     def async_apply_contents(self) -> None:
-        """Lay the stored contents over the published parcels, without a fetch."""
-        for code, parcel in self._coded:
-            parcel["contents"] = self.contents_store.get(code)
+        """Lay the stored contents over the published parcels, without a fetch.
+
+        Publishes new dicts: Home Assistant's current states hold the old ones,
+        so changing those in place would look like no change at all.
+        """
+        fresh = {
+            id(parcel): {**parcel, "contents": self.contents_store.get(code)}
+            for code, parcel in self._coded
+        }
+
+        def reapplied(parcels: list[dict]) -> list[dict]:
+            return [fresh.get(id(parcel), parcel) for parcel in parcels]
+
+        self._coded = [(code, fresh[id(parcel)]) for code, parcel in self._coded]
+        self.data = reapplied(self.data or [])
+        self.delivered = reapplied(self.delivered)
+        self.outgoing = reapplied(self.outgoing)
+        self.delivered_outgoing = reapplied(self.delivered_outgoing)
         self.async_update_listeners()
 
     def _device_id(self) -> str | None:
