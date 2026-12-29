@@ -379,6 +379,13 @@ class EvriCoordinator(DataUpdateCoordinator[list[dict]]):
                 "Evri's public tracking endpoint is unavailable for all tracked parcels"
             )
 
+        # A parcel that has never been fetched successfully still needs its
+        # place in the data: without it the sensor is dropped from the registry
+        # and polling can stop before the parcel is ever retried.
+        never_fetched = {code for code in codes_to_fetch if code not in raws_by_code}
+        for code in never_fetched:
+            raws_by_code[code] = {"_configuredTrackingCode": code}
+
         include_history = self._include_history
         entries = [
             (code, normalize_parcel(raw, include_history=include_history))
@@ -424,8 +431,17 @@ class EvriCoordinator(DataUpdateCoordinator[list[dict]]):
         )
 
         # Events and remembered state cover every parcel; the retention option
-        # only limits what the delivered sensor shows.
-        incoming = normalized_active + delivered_sorted
+        # only limits what the delivered sensor shows. A never-fetched parcel
+        # stays out: its placeholder status is not the carrier's, and the first
+        # real one would otherwise fire as a change or a delivery. One already
+        # known keeps its remembered state.
+        placeholders = {id(parcel) for code, parcel in entries if code in never_fetched}
+        incoming = [
+            parcel
+            for parcel in normalized_active + delivered_sorted
+            if id(parcel) not in placeholders
+            or parcel["barcode"] in (self._known_state or {})
+        ]
         self._fire_change_events(incoming)
         self._known_state = self._status_map(incoming)
         self._known_delivery_times = {
@@ -434,7 +450,12 @@ class EvriCoordinator(DataUpdateCoordinator[list[dict]]):
             if parcel.get("barcode")
         }
 
-        combined_outgoing = self.outgoing + delivered_outgoing_sorted
+        combined_outgoing = [
+            parcel
+            for parcel in self.outgoing + delivered_outgoing_sorted
+            if id(parcel) not in placeholders
+            or parcel["barcode"] in (self._known_outgoing_state or {})
+        ]
         self._fire_outgoing_change_events(combined_outgoing)
         self._known_outgoing_state = self._status_map(combined_outgoing)
 

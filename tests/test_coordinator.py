@@ -244,3 +244,127 @@ async def test_a_parcel_the_delivered_list_leaves_out_still_fires_delivered(hass
 
     assert sorted(e.data["barcode"] for e in delivered) == sorted([first, second])
     assert len(coordinator.delivered) == 1
+
+
+async def test_a_failed_first_fetch_keeps_the_parcel_and_the_polling(hass):
+    """A delivered parcel next to it must not let polling stop."""
+    entry = _entry([{CONF_TRACKING_CODE: DELIVERED_CODE}])
+    entry.add_to_hass(hass)
+    replies = {
+        DELIVERED_CODE: delivered_sample(DELIVERED_CODE),
+        ACTIVE_CODE: EvriApiError("HTTP 500"),
+    }
+    client = AsyncMock()
+
+    async def _get(code, *args, **kwargs):
+        if isinstance(replies[code], Exception):
+            raise replies[code]
+        return replies[code]
+
+    client.async_get_parcel.side_effect = _get
+    coordinator = EvriCoordinator(hass, client, entry)
+
+    await coordinator._async_update_data()
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_PARCELS: [
+                {CONF_TRACKING_CODE: DELIVERED_CODE},
+                {CONF_TRACKING_CODE: ACTIVE_CODE},
+            ],
+        },
+    )
+
+    for _ in range(2):
+        data = await coordinator._async_update_data()
+
+        assert [parcel["barcode"] for parcel in data] == [ACTIVE_CODE]
+        assert data[0]["status"] == ParcelStatus.UNKNOWN
+        assert coordinator.update_interval is not None
+
+
+async def test_a_failed_first_fetch_does_not_fake_a_delivery(hass):
+    """A parcel delivered long ago may fail its first fetch."""
+    entry = _entry([{CONF_TRACKING_CODE: ACTIVE_CODE}])
+    entry.add_to_hass(hass)
+    replies = {
+        ACTIVE_CODE: active_sample(ACTIVE_CODE),
+        DELIVERED_CODE: EvriApiError("HTTP 500"),
+    }
+    client = AsyncMock()
+
+    async def _get(code, *args, **kwargs):
+        if isinstance(replies[code], Exception):
+            raise replies[code]
+        return replies[code]
+
+    client.async_get_parcel.side_effect = _get
+    coordinator = EvriCoordinator(hass, client, entry)
+
+    await coordinator._async_update_data()
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_PARCELS: [
+                {CONF_TRACKING_CODE: ACTIVE_CODE},
+                {CONF_TRACKING_CODE: DELIVERED_CODE},
+            ],
+        },
+    )
+    fired = []
+    for suffix in ("parcel_registered", "parcel_status_changed", "parcel_delivered"):
+        hass.bus.async_listen(f"{DOMAIN}_{suffix}", lambda e: fired.append(e))
+
+    await coordinator._async_update_data()
+    await coordinator._async_update_data()
+    replies[DELIVERED_CODE] = delivered_sample(DELIVERED_CODE)
+    await coordinator._async_update_data()
+    await hass.async_block_till_done()
+
+    assert len(coordinator.delivered) == 1
+    assert fired == []
+
+
+async def test_a_failed_fetch_does_not_forget_an_unknown_parcel(hass):
+    """Its delivery must still fire when a request failed in between."""
+    entry = _entry([{CONF_TRACKING_CODE: ACTIVE_CODE}])
+    entry.add_to_hass(hass)
+    replies = {ACTIVE_CODE: active_sample(ACTIVE_CODE), DELIVERED_CODE: None}
+    client = AsyncMock()
+
+    async def _get(code, *args, **kwargs):
+        if isinstance(replies[code], Exception):
+            raise replies[code]
+        return replies[code]
+
+    client.async_get_parcel.side_effect = _get
+    coordinator = EvriCoordinator(hass, client, entry)
+
+    await coordinator._async_update_data()
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_PARCELS: [
+                {CONF_TRACKING_CODE: ACTIVE_CODE},
+                {CONF_TRACKING_CODE: DELIVERED_CODE},
+            ],
+        },
+    )
+    await coordinator._async_update_data()
+    await hass.async_block_till_done()
+
+    fired = []
+    for suffix in ("parcel_registered", "parcel_status_changed", "parcel_delivered"):
+        hass.bus.async_listen(f"{DOMAIN}_{suffix}", lambda e: fired.append(e))
+
+    replies[DELIVERED_CODE] = EvriApiError("HTTP 500")
+    await coordinator._async_update_data()
+    replies[DELIVERED_CODE] = delivered_sample(DELIVERED_CODE)
+    await coordinator._async_update_data()
+    await hass.async_block_till_done()
+
+    assert len(coordinator.delivered) == 1
+    assert [event.event_type for event in fired] == [f"{DOMAIN}_parcel_delivered"]
