@@ -57,11 +57,11 @@ KNOWN_CAPABILITIES = frozenset(
 #   "pickup_point"       parcel["pickup_point"] is ever non-null (beyond the "pickup" bool)
 #   "url"                parcel["url"] is ever non-null
 #   "history"            the include_history option is implemented and does something
-CAPABILITIES = frozenset({"url", "history"})
+CAPABILITIES = frozenset({"url", "history", "delivery_window"})
 
 # Fields not confirmed yet — the docs site shows them as "awaiting data".
 # Move a field into the declaration above once a real parcel shows it.
-PENDING_CAPABILITIES = frozenset({"delivery_window", "pickup_point"})
+PENDING_CAPABILITIES = frozenset({"pickup_point"})
 
 # If this carrier ever grows a second backend with a genuinely different
 # payload shape (a country-specific API, not just a config option), replace

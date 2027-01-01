@@ -1,6 +1,7 @@
 """Tests for Evri canonical normalization."""
 
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -12,6 +13,7 @@ from custom_components.evri.const import (
     ParcelStatus,
 )
 from custom_components.evri.parcels import (
+    _eta_shapes_logged,
     _unmapped_statuses_logged,
     apply_delivered_filter,
     build_history,
@@ -26,7 +28,16 @@ from custom_components.evri.parcels import (
     tracking_url,
 )
 
-from .payloads import ACTIVE_CODE, active_sample, delivered_sample, event, pickup_sample
+from .payloads import (
+    ACTIVE_CODE,
+    active_sample,
+    delivered_eta_sample,
+    delivered_sample,
+    event,
+    pickup_sample,
+    summer_sample,
+    winter_sample,
+)
 
 CANONICAL_KEYS = [
     "carrier",
@@ -126,13 +137,99 @@ def test_pending_and_history_cap():
     assert len(build_history(events)) == 20
 
 
-def test_nonempty_eta_warns_without_publishing_values(caplog):
+def test_eta_window_comes_from_the_latest_scan():
+    parcel = normalize_parcel(winter_sample())
+    assert parcel["status"] is ParcelStatus.OUT_FOR_DELIVERY
+    assert parcel["planned_from"] == "2026-12-31T11:00:00Z"
+    assert parcel["planned_to"] == "2026-12-31T12:00:00Z"
+    # Winter: 11:00Z is 11:00 local (GMT).
+    local = parse_iso(parcel["planned_from"]).astimezone(ZoneInfo("Europe/London"))
+    assert (local.hour, local.minute) == (11, 0)
+
+
+def test_summer_eta_is_true_utc():
+    # The courier advertises 14:30-16:30 local; the eta reads 13:30Z-15:30Z.
+    parcel = normalize_parcel(summer_sample())
+    assert parcel["planned_from"] == "2025-07-05T13:30:00Z"
+    assert parcel["planned_to"] == "2025-07-05T15:30:00Z"
+    zone = ZoneInfo("Europe/London")
+    start = parse_iso(parcel["planned_from"]).astimezone(zone)
+    end = parse_iso(parcel["planned_to"]).astimezone(zone)
+    assert (start.hour, start.minute) == (14, 30)
+    assert (end.hour, end.minute) == (16, 30)
+
+
+def test_a_revised_eta_on_a_newer_scan_wins():
+    raw = winter_sample()
+    raw["trackingEvents"].insert(
+        0,
+        event(
+            "4_COURIER",
+            "2026-12-31T12:30:00Z",
+            "DELIVERY_1300_1400",
+            eta={"start": "2026-12-31T13:00:00Z", "end": "2026-12-31T14:00:00Z"},
+        ),
+    )
+    parcel = normalize_parcel(raw)
+    assert parcel["planned_from"] == "2026-12-31T13:00:00Z"
+    assert parcel["planned_to"] == "2026-12-31T14:00:00Z"
+
+
+def test_a_newer_scan_without_eta_keeps_the_last_window():
+    raw = winter_sample()
+    raw["trackingEvents"].insert(
+        0, event("4_COURIER", "2026-12-31T11:30:00Z", "COURIER_DELIVERY")
+    )
+    parcel = normalize_parcel(raw)
+    assert parcel["planned_from"] == "2026-12-31T11:00:00Z"
+    assert parcel["planned_to"] == "2026-12-31T12:00:00Z"
+
+
+def test_the_window_is_blanked_once_delivered():
+    parcel = normalize_parcel(delivered_eta_sample())
+    assert parcel["status"] is ParcelStatus.DELIVERED
+    assert parcel["planned_from"] is None
+    assert parcel["planned_to"] is None
+
+
+def test_no_eta_means_no_window_and_no_warning(caplog):
+    parcel = normalize_parcel(active_sample())
+    assert parcel["planned_from"] is None
+    assert parcel["planned_to"] is None
+    assert not [record for record in caplog.records if "ETA" in record.message]
+
+
+def test_an_unrecognised_eta_shape_warns_once_without_leaking_values(caplog):
     raw = active_sample()
     raw["trackingEvents"][0]["eta"] = {"from": "private", "to": "private"}
+    for _ in range(2):
+        parcel = normalize_parcel(raw)
+        assert parcel["planned_from"] is None
+        assert parcel["planned_to"] is None
+    warnings = [record for record in caplog.records if "ETA" in record.message]
+    assert len(warnings) == 1
+    assert "keys=['from', 'to']" in warnings[0].message
+    assert "private" not in caplog.text
+    assert _eta_shapes_logged == {"keys=['from', 'to'] (no start/end)"}
+
+
+def test_a_non_dict_eta_warns_without_leaking_values(caplog):
+    raw = active_sample()
+    raw["trackingEvents"][0]["eta"] = "private"
     parcel = normalize_parcel(raw)
     assert parcel["planned_from"] is None
-    assert "keys=['from', 'to']" in caplog.text
+    assert "type=str" in caplog.text
     assert "private" not in caplog.text
+
+
+def test_an_unparseable_eta_warns_without_leaking_values(caplog):
+    raw = active_sample()
+    raw["trackingEvents"][0]["eta"] = {"start": "not-a-date", "end": "also-bad"}
+    parcel = normalize_parcel(raw)
+    assert parcel["planned_from"] is None
+    assert parcel["planned_to"] is None
+    assert "unparseable" in caplog.text
+    assert "not-a-date" not in caplog.text
 
 
 def test_tracking_point_code_warns_once(caplog):
@@ -162,7 +259,12 @@ def test_tracking_point_code_warns_once(caplog):
         "PROCESSING_HUB",
         "COURIER_DELIVERY",
         "LOCAL_DEPOT_INBOUND",
+        "LOCAL_DEPOT",
         "DELAY_FIX_NWD",
+        "LEFT_PORCH",
+        "QUADIENT_LOCKER_DROPOFF",
+        "ONEHOURDELIVERY_1100_1200",
+        "DELIVERY_1430_1630",
     ],
 )
 def test_reviewed_tracking_point_codes_do_not_warn(point_code, caplog):
@@ -213,6 +315,6 @@ def test_sort_and_delivered_filters():
 
 
 def test_capabilities_are_truthful():
-    assert {"url", "history"} == CAPABILITIES
+    assert {"url", "history", "delivery_window"} == CAPABILITIES
     assert CAPABILITIES <= KNOWN_CAPABILITIES
     assert KNOWN_CAPABILITIES - {"contents"} >= CAPABILITIES

@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 import logging
+import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
 
@@ -53,13 +55,24 @@ _KNOWN_TRACKING_POINT_CODES = frozenset(
         "PROCESSING_HUB",
         "COURIER_DELIVERY",
         "LOCAL_DEPOT_INBOUND",
+        "LOCAL_DEPOT",
         "DELAY_FIX_NWD",
+        "LEFT_PORCH",
+        "QUADIENT_LOCKER_DROPOFF",
     }
 )
+
+# Time-window scans embed the advertised window in the code itself, e.g.
+# ONEHOURDELIVERY_1100_1200 or DELIVERY_1430_1630; match the family pattern
+# rather than enumerating every window. The structured eta field, not the
+# code, is the source for the delivery window.
+_WINDOW_POINT_CODE = re.compile(r"^(?:ONEHOUR)?DELIVERY_\d{4}_\d{4}$")
 _unmapped_statuses_logged: set[str] = set()
 _tracking_point_codes_logged: set[str] = set()
 _unparseable_timestamp_logged = False
-_eta_shape_logged = False
+# Privacy-safe signatures of unrecognised eta shapes already reported this
+# session (keys and type names only, never values) — see _warn_eta_shape_once.
+_eta_shapes_logged: set[str] = set()
 
 
 def _warn_unmapped_status(code: str) -> None:
@@ -76,7 +89,11 @@ def _warn_unmapped_status(code: str) -> None:
 
 def _warn_tracking_point_once(code: str) -> None:
     """Request privacy-safe reports until the point-code catalogue is known."""
-    if code in _KNOWN_TRACKING_POINT_CODES or code in _tracking_point_codes_logged:
+    if (
+        code in _KNOWN_TRACKING_POINT_CODES
+        or _WINDOW_POINT_CODE.match(code)
+        or code in _tracking_point_codes_logged
+    ):
         return
     _tracking_point_codes_logged.add(code)
     _LOGGER.warning(
@@ -300,6 +317,54 @@ def planned_for_status(
     return planned_from, planned_to
 
 
+# Evri is a UK carrier: naive times and bare dates are dated in its own zone,
+# and a single-ended window ends on the carrier's local day (see
+# planned_window). Aware eta timestamps keep their own offset, so the zone is
+# a no-op for the live-confirmed shape.
+CARRIER_ZONE = ZoneInfo("Europe/London")
+
+
+def _warn_eta_shape_once(signature: str) -> None:
+    """Report an unrecognised eta shape once per session, values never included."""
+    if signature in _eta_shapes_logged:
+        return
+    _eta_shapes_logged.add(signature)
+    _LOGGER.warning(
+        "Unrecognised Evri ETA shape — help us map it. Open an issue and paste "
+        "this line: %s\n  eta %s → delivery window omitted",
+        NEW_ISSUE_URL,
+        signature,
+    )
+
+
+def _eta_window(eta: Any) -> tuple[str | None, str | None]:
+    """Return ``(planned_from, planned_to)`` for a raw event ``eta`` object.
+
+    The live-confirmed shape is ``{"start": "<ISO Z>", "end": "<ISO Z>"}`` —
+    true UTC instants (a summer window advertised as 14:30-16:30 local reads
+    13:30Z-15:30Z, BST being UTC+1). Anything else yields no window and is
+    reported once per distinct shape.
+    """
+    if eta is None:
+        return None, None
+    if not isinstance(eta, dict):
+        _warn_eta_shape_once(f"type={type(eta).__name__}")
+        return None, None
+    start, end = eta.get("start"), eta.get("end")
+    if start is None and end is None:
+        _warn_eta_shape_once(f"keys={sorted(eta)} (no start/end)")
+        return None, None
+    # Epoch numbers must be converted before planned_window (see its docstring).
+    if isinstance(start, (int, float)):
+        start = to_iso_timestamp(start)
+    if isinstance(end, (int, float)):
+        end = to_iso_timestamp(end)
+    window = planned_window(start, end, zone=CARRIER_ZONE)
+    if window == (None, None):
+        _warn_eta_shape_once(f"keys={sorted(eta)} (unparseable)")
+    return window
+
+
 def is_pickup(
     route_flag: bool | None,
     status: ParcelStatus,
@@ -347,24 +412,7 @@ def _safe_raw(
 
 def normalize_parcel(raw: dict, *, include_history: bool = False) -> dict:
     """Return the exact suite canonical shape with a privacy-minimal raw block."""
-    global _eta_shape_logged  # noqa: PLW0603 - one-shot warning flag
     barcode = raw.get("_configuredTrackingCode")
-    if not _eta_shape_logged:
-        eta = next(
-            (
-                event.get("eta")
-                for event in _events(raw)
-                if event.get("eta") is not None
-            ),
-            None,
-        )
-        if eta is not None:
-            _eta_shape_logged = True
-            keys = sorted(eta) if isinstance(eta, dict) else [type(eta).__name__]
-            _LOGGER.warning(
-                "Evri returned a non-empty ETA shape; values remain omitted pending review (keys=%s)",
-                keys,
-            )
     ordered = _ordered_events(raw)
     for _, event in ordered:
         point = event.get("trackingPoint")
@@ -398,6 +446,19 @@ def normalize_parcel(raw: dict, *, include_history: bool = False) -> dict:
             for _, event in ordered
         ),
     )
+    # The delivery window rides on the latest scan carrying an eta, so a
+    # revised estimate on a newer scan wins; planned_for_status blanks it once
+    # the parcel is at its destination or done.
+    eta = next(
+        (
+            event.get("eta")
+            for _, event in reversed(ordered)
+            if event.get("eta") is not None
+        ),
+        None,
+    )
+    planned_from, planned_to = _eta_window(eta)
+    planned_from, planned_to = planned_for_status(status, planned_from, planned_to)
     return {
         "carrier": "Evri",
         "barcode": barcode,
@@ -408,8 +469,8 @@ def normalize_parcel(raw: dict, *, include_history: bool = False) -> dict:
         "raw_status": raw_status,
         "delivered": delivered,
         "delivered_at": delivered_at,
-        "planned_from": None,
-        "planned_to": None,
+        "planned_from": planned_from,
+        "planned_to": planned_to,
         "pickup": pickup,
         "pickup_point": None,
         "url": tracking_url(barcode),

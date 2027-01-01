@@ -23,7 +23,7 @@ def reset_one_shot_warnings():
     """
     parcels._unmapped_statuses_logged.clear()
     parcels._tracking_point_codes_logged.clear()
-    parcels._eta_shape_logged = False
+    parcels._eta_shapes_logged.clear()
     parcels._unparseable_timestamp_logged = False
 
 
