@@ -313,6 +313,8 @@ async def test_a_contents_change_reaches_the_list_sensor(hass):
             {CONF_TRACKING_CODE: ACTIVE_CODE, "contents": "Running shoes"},
         )
 
+    await hass.async_block_till_done()
+
     assert len(changes) == 1
     assert changes[0].data["old_state"].attributes["parcels"][0]["contents"] is None
     assert (
