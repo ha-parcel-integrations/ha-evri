@@ -61,7 +61,15 @@ attribute.
 | Field | Type | In `extra` as | Used by the integration for | Why |
 |---|---|---|---|---|
 | `trackingEvents.dateTime` | string | no | `delivered_at`, `history` | Already in `delivered_at` |
-| `trackingEvents.eta` | not confirmed | no | – | No filled value seen yet |
+
+## `trackingEvents.eta`
+
+An object: the expected delivery window of a scan. Most scans leave it empty.
+
+| Field | Type | In `extra` as | Used by the integration for | Why |
+|---|---|---|---|---|
+| `trackingEvents.eta.start` | string | no | `planned_from` | Already in `planned_from` |
+| `trackingEvents.eta.end` | string | no | `planned_to` | Already in `planned_to` |
 
 ## `trackingEvents.trackingStage`
 
