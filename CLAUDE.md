@@ -60,8 +60,12 @@ you act in one of these areas:
   keep entities stable through transient errors, delivered codes are skipped,
   and credential failure stops the remaining requests for that hub.
 - `raw` is a deliberate privacy allowlist. Recipient and address data is never
-  published. ETA, receiver, weight, dimensions and pickup-point name remain
-  `None` until reviewed redacted fixtures establish safe semantics.
+  published. The delivery window (`planned_from`/`planned_to`) is populated
+  from the live-confirmed eta shape — `{"start", "end"}` true UTC instants on
+  the latest scan carrying one (redacted winter/summer fixtures establish the
+  semantics; the summer fixture proves UTC, not local wall-clock). Receiver,
+  weight, dimensions and pickup-point name remain `None` until reviewed
+  redacted fixtures establish safe semantics.
 - Both `awaiting_pickup` and `en_route_to_pickup_point` are exposed. `pickup`
   is the `parcelShopDelivery` flag or a collection (`5_SHOP`) scan, or the
   parcel having reached a pickup-point stage, and stays true after collection.

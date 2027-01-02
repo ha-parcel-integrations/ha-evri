@@ -8,7 +8,15 @@ import pytest
 from custom_components.evri.const import ParcelStatus
 from custom_components.evri.parcels import normalize_parcel, parse_iso, planned_window
 
-from .payloads import active_sample, delivered_sample, event, pickup_sample
+from .payloads import (
+    active_sample,
+    delivered_eta_sample,
+    delivered_sample,
+    event,
+    pickup_sample,
+    summer_sample,
+    winter_sample,
+)
 
 CANONICAL_KEYS = [
     "carrier",
@@ -64,6 +72,9 @@ SAMPLES = {
     "flagged_in_transit": _flagged_in_transit,
     "problem": lambda: active_sample(stage="6"),
     "bare": lambda: {"_configuredTrackingCode": "H00AAA0000000009"},
+    "winter_eta": winter_sample,
+    "summer_eta": summer_sample,
+    "delivered_eta": delivered_eta_sample,
 }
 
 
